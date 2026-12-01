@@ -1235,23 +1235,24 @@ local function getPausedDurationBetween(pauseHistory, startTs, endTs)
   return total
 end
 
---- Seconds spent on each move: from the previous move (or the game start) to
--- this move, minus time the game was paused. A move without a timestamp counts
--- as 0. Returns all zeros if the game has no start time.
+--- Seconds spent on each move for the clock.
+-- The clock starts on the first move: that move's duration is 0. Later moves are
+-- timed from the previous move's timestamp, minus pauses. A move without a
+-- timestamp counts as 0.
 -- @return array of numbers, one per move in history order
 function Board:GetMoveDurations()
   local durations = {}
   local history = self._pauseHistory or {}
-  local startTs = self._startTime
-  for i, move in ipairs(self.moves or {}) do
+  local startTs = nil
+  for _, move in ipairs(self.moves or {}) do
+    local endTs = type(move.timestamp) == "number" and move.timestamp or nil
     local d = 0
-    if startTs then
-      local endTs = type(move.timestamp) == "number" and move.timestamp or startTs
+    if startTs and endTs then
       d = endTs - startTs - getPausedDurationBetween(history, startTs, endTs)
       if d < 0 then d = 0 end
-      startTs = endTs
     end
-    durations[i] = d
+    durations[#durations + 1] = d
+    if endTs then startTs = endTs end
   end
   return durations
 end
@@ -1263,14 +1264,32 @@ local function getTimeUsedByColor(self, color)
   local durations = self:GetMoveDurations()
   for i, move in ipairs(self.moves or {}) do
     local moveColor = (move.piece == move.piece:upper()) and "w" or "b"
-    if moveColor == stmKey then used = used + durations[i] end
+    if moveColor == stmKey then used = used + (durations[i] or 0) end
   end
   return used
 end
 
+-- Internal: Add the live/final thinking segment once the clock has started (after the first move).
+local function addCurrentTurnSegment(self, color, used, currentTime)
+  local moves = self.moves or {}
+  if #moves == 0 then return used end
+  local stmKey = (color == Constants.COLOR.WHITE) and "w" or "b"
+  if self._paused or not self.pos or self.pos.stm ~= stmKey then return used end
+  local last = moves[#moves]
+  local lastTs = type(last.timestamp) == "number" and last.timestamp or nil
+  if not lastTs then return used end
+  local now = currentTime
+  if now == nil then now = Util.TimeNow() end
+  if self._endTime and now > self._endTime then now = self._endTime end
+  local segment = now - lastTs
+  segment = segment - getPausedDurationBetween(self._pauseHistory or {}, lastTs, now)
+  if segment > 0 then used = used + segment end
+  return used
+end
+
 --- Get remaining time on the clock for a player (seconds).
--- Uses initial clock, move timestamps, and pause history. If the game is active and it is
--- that player's turn, includes the current segment (from last move or start to currentTime).
+-- Uses initial clock, move timestamps, and pause history. The clock does not tick until the
+-- first move is made. After that, if it is that player's turn, includes the current segment.
 -- @param color string Constants.COLOR.WHITE or Constants.COLOR.BLACK
 -- @param currentTime number|nil Optional "now" for active game (defaults to Util.TimeNow())
 -- @return number|nil Remaining seconds, or nil if clocks not used (startTime not set)
@@ -1285,44 +1304,20 @@ function Board:GetRemainingTime(color, currentTime)
     local moveColor = (move.piece == move.piece:upper()) and "w" or "b"
     if moveColor == stmKey then numMovesByColor = numMovesByColor + 1 end
   end
-  local used = getTimeUsedByColor(self, color)
-  -- Add current/final turn segment: for live games count up to now, for ended games count up to _endTime.
-  -- This ensures timeout is still detectable after the game has ended and been restored from history.
-  local now = currentTime
-  if now == nil then now = Util.TimeNow() end
-  if self._endTime and now > self._endTime then now = self._endTime end
-  if not self._paused and self.pos and self.pos.stm == stmKey then
-    local lastTs = (#moves > 0 and type(moves[#moves].timestamp) == "number") and moves[#moves].timestamp or self._startTime
-    local segment = now - lastTs
-    segment = segment - getPausedDurationBetween(self._pauseHistory or {}, lastTs, now)
-    if segment > 0 then used = used + segment end
-  end
+  local used = addCurrentTurnSegment(self, color, getTimeUsedByColor(self, color), currentTime)
   local remaining = initial + (numMovesByColor * increment) - used
   return remaining > 0 and remaining or 0
 end
 
 --- Time spent waiting for this side to move (seconds counted against their clock).
 -- Sum of all this color's turn durations (from move timestamps and pause history),
--- including the current turn if it's their turn and the game is active.
+-- including the current turn if it's their turn and the clock has started (after the first move).
 -- @param color string Constants.COLOR.WHITE or Constants.COLOR.BLACK
 -- @param currentTime number|nil Optional "now" (defaults to Util.TimeNow())
 -- @return number Seconds (0 if game not started or no clock)
 function Board:TimeThinking(color, currentTime)
   if not self._startTime then return 0 end
-  local used = getTimeUsedByColor(self, color)
-  local moves = self.moves or {}
-  local stmKey = (color == Constants.COLOR.WHITE) and "w" or "b"
-  local now = currentTime
-  if now == nil then now = Util.TimeNow() end
-  if self._endTime and now > self._endTime then now = self._endTime end
-  -- Add current/final turn segment (same logic as GetRemainingTime).
-  if not self._paused and self.pos and self.pos.stm == stmKey then
-    local lastTs = (#moves > 0 and type(moves[#moves].timestamp) == "number") and moves[#moves].timestamp or self._startTime
-    local segment = now - lastTs
-    segment = segment - getPausedDurationBetween(self._pauseHistory or {}, lastTs, now)
-    if segment > 0 then used = used + segment end
-  end
-  return used
+  return addCurrentTurnSegment(self, color, getTimeUsedByColor(self, color), currentTime)
 end
 
 --- Time left on the clock for this side (seconds).

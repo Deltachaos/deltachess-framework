@@ -628,11 +628,34 @@ Test.test("GetRemainingTime and TimeThinking: with start and moves", function()
   board:SetClock(Constants.COLOR.WHITE, 60)
   board:SetClock(Constants.COLOR.BLACK, 60)
   board:MakeMoveUci("e2e4", { timestamp = 1010 })
-  local rem = board:GetRemainingTime(Constants.COLOR.WHITE, 1015)
-  Test.assertNotNil(rem, "remaining time computed")
-  Test.assertTrue(rem <= 60, "remaining <= initial")
-  local thinking = board:TimeThinking(Constants.COLOR.WHITE, 1015)
-  Test.assertTrue(thinking >= 0, "thinking time non-negative")
+  -- First move starts the clock and costs White nothing; Black is on the clock.
+  Test.assertEq(board:GetRemainingTime(Constants.COLOR.WHITE, 1015), 60, "white still full after first move")
+  Test.assertEq(board:TimeThinking(Constants.COLOR.WHITE, 1015), 0, "white not charged for first move")
+  Test.assertEq(board:GetRemainingTime(Constants.COLOR.BLACK, 1015), 55, "black spent 5s since first move")
+  Test.assertEq(board:TimeThinking(Constants.COLOR.BLACK, 1015), 5, "black thinking after clock start")
+end)
+
+Test.test("clock does not tick before the first move", function()
+  local board = Board.New()
+  board:StartGame(1000)
+  board:SetClock(Constants.COLOR.WHITE, 60)
+  board:SetClock(Constants.COLOR.BLACK, 60)
+  Test.assertEq(board:TimeLeft(Constants.COLOR.WHITE, 1120), 60, "white full long after start")
+  Test.assertEq(board:TimeLeft(Constants.COLOR.BLACK, 1120), 60, "black full long after start")
+  Test.assertEq(board:TimeThinking(Constants.COLOR.WHITE, 1120), 0, "no white thinking yet")
+  Test.assertEq(board:GetMoveDurations()[1], nil, "no moves yet")
+end)
+
+Test.test("GetMoveDurations: first move is free, later moves are timed", function()
+  local board = Board.New()
+  board:StartGame(1000)
+  board:MakeMoveUci("e2e4", { timestamp = 1090 })
+  board:MakeMoveUci("e7e5", { timestamp = 1110 })
+  board:MakeMoveUci("g1f3", { timestamp = 1125 })
+  local durations = board:GetMoveDurations()
+  Test.assertEq(durations[1], 0, "first move starts the clock")
+  Test.assertEq(durations[2], 20, "black's first reply")
+  Test.assertEq(durations[3], 15, "white's second move")
 end)
 
 Test.test("GetDuration", function()
@@ -1097,9 +1120,10 @@ Test.test("GetStatus: ENDED when white's clock expired from completed moves", fu
   board:StartGame(1000)
   board:SetClock(Constants.COLOR.WHITE, 10)
   board:SetClock(Constants.COLOR.BLACK, 600)
-  -- White uses 15 seconds on a 10-second clock
-  board:MakeMoveUci("e2e4", { timestamp = 1015 })
-  -- Now it's black's turn; white already exceeded their time
+  -- First move is free; White is charged starting on the second move.
+  board:MakeMoveUci("e2e4", { timestamp = 1005 })
+  board:MakeMoveUci("e7e5", { timestamp = 1010 })
+  board:MakeMoveUci("g1f3", { timestamp = 1030 }) -- White used 20s on a 10s clock
   Test.assertEq(board:GetStatus(), Constants.ENDED, "status should be ENDED when white's clock expired")
   Test.assertEq(board:GetResult(), Constants.BLACK, "black wins on time")
   Test.assertEq(board:GetEndReason(), Constants.REASON_TIMEOUT, "reason should be timeout")
@@ -1113,12 +1137,23 @@ Test.test("GetStatus: ENDED when black's clock expired from completed moves", fu
   board:SetClock(Constants.COLOR.WHITE, 600)
   board:SetClock(Constants.COLOR.BLACK, 10)
   board:MakeMoveUci("e2e4", { timestamp = 1005 })
-  -- Black uses 20 seconds on a 10-second clock
+  -- Black uses 20 seconds on a 10-second clock after the clock has started
   board:MakeMoveUci("e7e5", { timestamp = 1025 })
   -- Now it's white's turn; black already exceeded their time
   Test.assertEq(board:GetStatus(), Constants.ENDED, "status should be ENDED when black's clock expired")
   Test.assertEq(board:GetResult(), Constants.WHITE, "white wins on time")
   Test.assertEq(board:GetEndReason(), Constants.REASON_TIMEOUT, "reason should be timeout")
+end)
+
+Test.test("GetStatus: RUNNING when only White's first move was slow", function()
+  local board = Board.New()
+  local now = os.time()
+  board:StartGame(now - 15)
+  board:SetClock(Constants.COLOR.WHITE, 10)
+  board:SetClock(Constants.COLOR.BLACK, 600)
+  board:MakeMoveUci("e2e4", { timestamp = now })
+  Test.assertEq(board:GetStatus(), Constants.RUNNING, "first move does not flag White")
+  Test.assertEq(board:GetRemainingTime(Constants.COLOR.WHITE, now), 10, "White still has full clock")
 end)
 
 Test.test("GetStatus: ENDED when side to move times out in real-time", function()
@@ -1140,7 +1175,9 @@ Test.test("IsGameOver: returns true with timeout reason when clock expired", fun
   board:StartGame(1000)
   board:SetClock(Constants.COLOR.WHITE, 10)
   board:SetClock(Constants.COLOR.BLACK, 600)
-  board:MakeMoveUci("e2e4", { timestamp = 1015 })
+  board:MakeMoveUci("e2e4", { timestamp = 1005 })
+  board:MakeMoveUci("e7e5", { timestamp = 1010 })
+  board:MakeMoveUci("g1f3", { timestamp = 1030 })
   local isOver, reason = board:IsGameOver()
   Test.assertTrue(isOver, "game is over")
   Test.assertEq(reason, Constants.REASON_TIMEOUT, "reason is timeout")
@@ -1167,30 +1204,27 @@ Test.test("GetStatus: RUNNING when no clocks configured (no timeout check)", fun
   Test.assertEq(board:GetStatus(), Constants.RUNNING, "status should be RUNNING without clocks")
 end)
 
-Test.test("Timeout: black loses on time after white moves and 6 seconds elapse", function()
+Test.test("Timeout: black loses on time after white moves and clock expires", function()
   local board = Board.New()
   board:StartGame()
   board:SetClock(Constants.COLOR.WHITE, 2)
   board:SetClock(Constants.COLOR.BLACK, 2)
-  board:MakeMoveUci("e2e4")  -- white moves instantly, now it's black's turn
-  -- Wait 6 seconds so black's 5-second clock expires
+  board:MakeMoveUci("e2e4")  -- starts the clock; now it's black's turn
   Test.sleep(3)
   Test.assertEq(board:GetStatus(), Constants.ENDED, "game should be ended")
   Test.assertEq(board:GetResult(), Constants.WHITE, "white wins on time")
   Test.assertEq(board:GetEndReason(), Constants.REASON_TIMEOUT, "reason is timeout")
 end)
 
-Test.test("Timeout: white loses on time without making a move after 6 seconds", function()
+Test.test("Timeout: waiting before any move does not flag White", function()
   local board = Board.New()
   board:StartGame()
   board:SetClock(Constants.COLOR.WHITE, 2)
   board:SetClock(Constants.COLOR.BLACK, 2)
-  -- No move made — white's clock is ticking
-  -- Wait 6 seconds so white's 5-second clock expires
   Test.sleep(3)
-  Test.assertEq(board:GetStatus(), Constants.ENDED, "game should be ended")
-  Test.assertEq(board:GetResult(), Constants.BLACK, "black wins on time")
-  Test.assertEq(board:GetEndReason(), Constants.REASON_TIMEOUT, "reason is timeout")
+  Test.assertEq(board:GetStatus(), Constants.RUNNING, "clock has not started")
+  Test.assertFalse(board:IsEnded(), "no timeout before first move")
+  Test.assertNil(board:GetEndReason(), "no end reason yet")
 end)
 
 --------------------------------------------------------------------------------
@@ -1222,13 +1256,15 @@ Test.test("Timeout survives serialize/deserialize when side-to-move ran out", fu
 end)
 
 Test.test("Timeout survives serialize/deserialize when non-moving side exceeded clock", function()
-  -- White has 10s, makes move at 15s (exceeded clock). Black to move.
+  -- First move is free; White exceeds on the second move. Black to move.
   local board = Board.New()
   board:StartGame(1000)
   board:SetClock(Constants.COLOR.WHITE, 10)
   board:SetClock(Constants.COLOR.BLACK, 600)
-  board:MakeMoveUci("e2e4", { timestamp = 1015 })
-  board:SetEndTime(1016)
+  board:MakeMoveUci("e2e4", { timestamp = 1005 })
+  board:MakeMoveUci("e7e5", { timestamp = 1010 })
+  board:MakeMoveUci("g1f3", { timestamp = 1030 })
+  board:SetEndTime(1031)
 
   -- Verify before serialization
   Test.assertEq(board:GetEndReason(), Constants.REASON_TIMEOUT, "reason is timeout before serialize")
@@ -1314,7 +1350,7 @@ Test.test("Checkmate survives serialize/deserialize with clocks (not mis-detecte
 end)
 
 Test.test("TimeLeft reflects final segment for ended game with _endTime", function()
-  -- White has 60s clock. Moves at +5s. Black has 60s, game ends at +25s (black thinking 20s).
+  -- First move starts the clock (free for White). Black thinks until endTime.
   local board = Board.New()
   board:StartGame(1000)
   board:SetClock(Constants.COLOR.WHITE, 60)
@@ -1322,9 +1358,8 @@ Test.test("TimeLeft reflects final segment for ended game with _endTime", functi
   board:MakeMoveUci("e2e4", { timestamp = 1005 })
   board:SetEndTime(1025)
 
-  -- White used 5s, should have 55s left
   local whiteLeft = board:TimeLeft(Constants.COLOR.WHITE, 1025)
-  Test.assertEq(whiteLeft, 55, "white has 55s left")
+  Test.assertEq(whiteLeft, 60, "white first move is free")
 
   -- Black used 20s (1005 to 1025), should have 40s left
   local blackLeft = board:TimeLeft(Constants.COLOR.BLACK, 1025)
@@ -1349,14 +1384,14 @@ end
 Test.test("GetMoveDurations: seconds per move, paused time left out", function()
   local d = timedBoard():GetMoveDurations()
   Test.assertEq(#d, 3, "one duration per move")
-  Test.assertEq(d[1], 3.5, "first move counts from the game start")
+  Test.assertEq(d[1], 0, "first move starts the clock and costs nothing")
   Test.assertEq(d[2], 0.75, "fractions are kept")
   Test.assertEq(d[3], 5.75, "the 10 second pause is not counted")
 end)
 
 Test.test("GetMoveDurations: clock time adds up to the per-move times", function()
   local board = timedBoard()
-  Test.assertEq(board:TimeThinking(Constants.COLOR.WHITE, 1020), 3.5 + 5.75, "white")
+  Test.assertEq(board:TimeThinking(Constants.COLOR.WHITE, 1020), 5.75, "white charged after clock start")
   Test.assertEq(board:TimeThinking(Constants.COLOR.BLACK, 1020), 0.75, "black")
 end)
 
